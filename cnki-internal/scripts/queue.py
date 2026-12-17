@@ -8,11 +8,20 @@ STATUS = {
     'pending':'待下载', 'login_required':'需机构登录', 'captcha_required':'需人工验证',
     'access_denied':'未获授权或需付费', 'not_found':'未找到', 'mismatch':'题录不符或不唯一',
     'no_pdf':'没有可确认的 PDF 入口', 'download_not_confirmed':'未确认新文件',
-    'invalid_file':'下载内容不是完整 PDF', 'review':'文件待人工核对', 'existing':'已核对已有全文',
+    'invalid_file':'下载内容不是完整 PDF', 'review':'文件待人工核对',
     'ok':'下载并核对通过', 'stale':'文件缺失或校验变化', 'interrupted':'中断待续',
-    'unsupported_format':'非 PDF 原件待处理', 'waiting_download':'已提交，须先查下载记录'
+    'unsupported_format':'知网原件为非 PDF 格式', 'waiting_download':'已提交，须先查下载记录',
+    'origin_rejected':'下载来源无法确认为知网'
 }
-OK={'existing','ok'}
+OK={'ok'}
+def official_host(host):
+    return bool(isinstance(host,str) and re.fullmatch(r'(?:[a-z0-9-]+\.)*cnki\.(?:net|com\.cn)',host,re.I))
+def valid_receipt(it):
+    if it.get('source')!='cnki' or not official_host(it.get('downloadHost')):return False
+    try:
+        clock=datetime.fromisoformat(it['receivedAt'].replace('Z','+00:00'))
+        return clock.tzinfo is not None and isinstance(it['receivedBytes'],int) and it['receivedBytes']>0
+    except (KeyError,TypeError,ValueError,AttributeError):return False
 READY={'pending','login_required','captcha_required','stale','interrupted'}
 def stamp():return datetime.now(timezone.utc).isoformat(timespec='seconds')
 def norm(s):return ''.join(x for x in unicodedata.normalize('NFKC',s).lower() if x.isalnum())
@@ -50,9 +59,7 @@ def read_ris(file):
         if not re.fullmatch(r'[A-Za-z0-9_-]{1,36}',code) or code in ids:code='CN'+str(len(seen)).zfill(3)
         while code in ids:code+='x'
         ids.add(code)
-        landing=val('UR')
-        if not re.fullmatch(r'https?://(?:www\.jcad\.cn|www\.designartj\.com|jslm\.packjour\.cn)/(?:CN/|article/doi/)10\.[a-zA-Z0-9._/-]+',landing):landing=''
-        yield dict(code=code,title=title,author=who,journal=val('JO','JF','T2'),year=yr,cnki=key,article=landing,doi=val('DO'),
+        yield dict(code=code,title=title,author=who,journal=val('JO','JF','T2'),year=yr,cnki=key,doi=val('DO'),
                    status='pending',url='https://kns.cnki.net/kns8s/defaultresult/index?kw='+quote('"'+title+'"',safe=''))
 def ocr_page(f):
     swift=Path('/usr/bin/swift')
@@ -93,7 +100,7 @@ def check_pdf(f,it):
     if method=='ocr' and it.get('doi') and norm(it['doi']) not in first:return 'review',n
     it['verification']=method
     return 'ok',n
-def save_copy(root,it,src,subdir):
+def save_copy(root,it,src,subdir,ext='.pdf'):
     final=root/subdir
     if final.is_symlink():raise ValueError('文件目录不能是符号链接')
     final.mkdir(exist_ok=True)
@@ -106,35 +113,35 @@ def save_copy(root,it,src,subdir):
     try:
         if sha(tmpfile)!=digest:raise ValueError('文件复制期间发生变化')
         for idx in range(1000):
-            target=final/(base+('' if idx==0 else '_'+str(idx+1))+'.pdf')
+            target=final/(base+('' if idx==0 else '_'+str(idx+1))+ext)
             try:os.link(tmpfile,target);break
             except FileExistsError:
                 if not target.is_symlink() and target.is_file() and sha(target)==digest:break
         else:raise ValueError('同名冲突过多')
     finally:tmpfile.unlink(missing_ok=True)
     return target.relative_to(root).as_posix(),digest
-def publish_file(root,it,src,existing=False):
+def publish_file(root,it,src):
     result,n=check_pdf(src,it)
     if result!='ok':
-        if not existing:
-            it.update(status=result,pages=n)
-            if result=='review' and n>=1:
-                hold,digest=save_copy(root,it,src,'待核对')
-                it.update(reviewFile=hold,reviewHash=digest)
+        it.update(status=result,pages=n)
+        if result in ('review','unsupported_format'):
+            ext='.pdf' if result=='review' else '.caj'
+            hold,digest=save_copy(root,it,src,'待核对',ext)
+            it.update(reviewFile=hold,reviewHash=digest)
         return
     rel,digest=save_copy(root,it,src,'原文')
-    it.update(status='existing' if existing else 'ok',pages=n,sha256=digest,file=rel,verifiedAt=stamp())
+    it.update(status='ok',pages=n,sha256=digest,file=rel,verifiedAt=stamp())
 def check_existing(root,items):
     for it in items:
         if it['status'] not in OK:continue
         f=root/it['file']
-        if f.resolve().parent!=root/'原文' or f.is_symlink() or not f.is_file() or sha(f)!=it['sha256']:
+        if not valid_receipt(it) or f.resolve().parent!=root/'原文' or f.is_symlink() or not f.is_file() or f.stat().st_size!=it['receivedBytes'] or sha(f)!=it['sha256']:
             it.update(status='stale')
-            for field in ('file','sha256','verifiedAt','pages','submittedAt','source'):it.pop(field,None)
+            for field in ('file','sha256','verifiedAt','pages','submittedAt','source','downloadHost','receivedAt','receivedBytes'):it.pop(field,None)
 def confirm_visual(root,it,args):
     """An explicit post-review receipt for a rendered scan. No automated callers."""
     from pypdf import PdfReader
-    if it['status']!='review' or not it.get('reviewFile'):raise ValueError('需要已留存的待核对 PDF')
+    if not valid_receipt(it) or it['status']!='review' or not it.get('reviewFile'):raise ValueError('需要已留存且来源已确认的知网 PDF')
     f=root/it['reviewFile']
     if f.resolve().parent!=root/'待核对' or f.is_symlink():raise ValueError('复核路径不符')
     if not args.sha256 or args.sha256!=it['reviewHash'] or sha(f)!=args.sha256:raise ValueError('文件在复核期间有变化')
@@ -148,58 +155,58 @@ def write_report(root,data):
     entries=data['items']
     data.update(updated=stamp(),counts=dict(collections.Counter(x['status'] for x in entries)))
     good=[i for i in entries if i['status'] in OK]
-    lines=['# 国内论文下载进度','',f"共 {len(entries)} 篇，已核对 {len(good)} 篇，尚缺 {len(entries)-len(good)} 篇。",'',
-           '点题名打开知网检索。已核对条目通过 PDF 解析、题名与已有第一作者匹配，并保留文件散列。扫描件使用本机识别或人工对照，待核对文件不计入全文数。','',
-           '|编号|题名|刊年|当前状态|全文|期刊入口|','|---|---|---|---|---|---|']
+    lines=['# 中国知网官方渠道下载进度','',f"共 {len(entries)} 篇，已从知网下载并核对 {len(good)} 篇，尚缺 {len(entries)-len(good)} 篇。",'',
+           '点题名打开知网检索。只有知网下载记录和本地 PDF 都核对通过的论文计入完成数。下载域名、时间、文件大小与 SHA-256 见 queue.json。其他渠道取得的文件不计入本表。','',
+           '|编号|题名|刊年|当前状态|文件|下载域名|','|---|---|---|---|---|---|']
     for it in entries:
         link='['+str(it.get('pages',0))+' 页]('+quote(it.get('file',''))+')' if it['status'] in OK else ''
-        if it['status']=='review' and it.get('reviewFile'):link='[待核对文件]('+quote(it['reviewFile'])+')'
+        if it['status'] in ('review','unsupported_format') and it.get('reviewFile'):link='[待核对文件]('+quote(it['reviewFile'])+')'
         if it['status'] in OK and it.get('verification')=='ocr':link+=' · 本机 OCR'
         if it['status'] in OK and it.get('verification')=='visual':link+=' · 人工核看'
         title=re.sub(r'[\[\]|<>]',' ',it['title'])
-        article=it.get('article','')
-        journal='[期刊页]('+article+')' if re.fullmatch(r'https?://[a-zA-Z0-9.-]+/[a-zA-Z0-9._/-]+',article) else ''
-        source={'journal':'（期刊官网）','cnki':'（知网）','local':'（本地）'}.get(it.get('source'),'') if it['status']=='ok' else ''
-        lines.append(f"|{it['code']}|[{title}]({it['url']})|{it['year']}|{STATUS[it['status']]}{source}|{link}|{journal}|")
+        host=it['downloadHost'] if valid_receipt(it) else ''
+        lines.append(f"|{it['code']}|[{title}]({it['url']})|{it['year']}|{STATUS[it['status']]}|{link}|{host}|")
     atomic(root/'queue.json',json.dumps(data,ensure_ascii=False,indent=2)+'\n')
     atomic(root/'下载进度.md','\n'.join(lines)+'\n')
     atomic(root/'待下载题名.txt',''.join(i['title']+'\n' for i in entries if i['status'] not in OK))
 def main():
     ap=argparse.ArgumentParser()
     ap.add_argument('op',choices=['init','next','mark','accept','summary','retry','get','confirm-visual'])
-    ap.add_argument('--source',choices=['cnki','journal','local'],default='local')
+    ap.add_argument('--source',choices=['cnki'])
+    ap.add_argument('--host')
+    ap.add_argument('--received')
+    ap.add_argument('--bytes',type=int)
     for k in ['title','author','doi','sha256']:ap.add_argument('--'+k)
     ap.add_argument('--pages',type=int)
-    for k in ['out','ris','existing','code','file','state']:ap.add_argument('--'+k,required=k=='out')
+    for k in ['out','ris','code','file','state']:ap.add_argument('--'+k,required=k=='out')
     args=ap.parse_args()
     root=Path(args.out).resolve()
     root.mkdir(parents=True,exist_ok=True)
     path=root/'queue.json'
     if path.exists():data=json.loads(path.read_text('utf8'))
-    elif args.op=='init':data={'version':1,'risHash':sha(Path(args.ris)),'items':list(read_ris(Path(args.ris)))}
+    elif args.op=='init' and args.ris:data={'version':2,'channel':'cnki','risHash':sha(Path(args.ris)),'items':list(read_ris(Path(args.ris)))}
     else:ap.error('请先 init')
+    if data.get('channel')!='cnki' or data.get('version')!=2:ap.error('请选择知网专用队列，其他来源的旧队列保持原样')
     entries=data['items']
     if not entries:ap.error('RIS 中没有中文或知网题录')
     check_existing(root,entries)
     if args.op=='init':
         if data['risHash']!=sha(Path(args.ris)):ap.error('目录已有其他清单，请换目录')
-        if args.existing:
-            for it in entries:
-                if it['status'] in OK:continue
-                for f in sorted(Path(args.existing).glob(it['code']+'_*.pdf')):
-                    publish_file(root,it,f,True)
-                    if it['status'] in OK:break
     if args.op in ('accept','mark','retry','get','confirm-visual'):
         it=next((i for i in entries if i['code']==args.code),None)
         if not it:ap.error('编号不存在')
         if args.op!='get' and it['status'] not in OK:
             if args.op=='accept':
-                publish_file(root,it,Path(args.file))
-                if it['status'] in ('ok','review'):it['source']=args.source
+                receipt=dict(source=args.source,downloadHost=args.host,receivedAt=args.received,receivedBytes=args.bytes)
+                if not valid_receipt(receipt) or not args.file:ap.error('需要知网浏览器下载记录')
+                src=Path(args.file)
+                if not src.is_file() or src.is_symlink() or src.stat().st_size!=args.bytes:ap.error('文件与知网下载记录不一致')
+                publish_file(root,it,src)
+                it.update(receipt)
             elif args.op=='confirm-visual':confirm_visual(root,it,args)
             elif args.op=='retry':
                 it['status']='pending'
-                it.pop('submittedAt',None)
+                for field in ('submittedAt','source','downloadHost','receivedAt','receivedBytes','reviewFile','reviewHash','pages'):it.pop(field,None)
             elif args.state in STATUS and args.state not in OK:
                 it['status']=args.state
                 if args.state=='waiting_download':it['submittedAt']=datetime.now(timezone.utc).isoformat(timespec='milliseconds')

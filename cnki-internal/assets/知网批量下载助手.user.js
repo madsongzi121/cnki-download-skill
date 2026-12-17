@@ -1,9 +1,9 @@
 // ==UserScript==
-// @name         知网批量下载助手（后台续传版）
+// @name         知网批量下载助手（知网官方渠道限定）
 // @name:en      CNKI Batch Downloader (local resume edition)
 // @namespace    local.cnki.download.resume
-// @version      2.0.0
-// @description  选中论文后在后台串行下载。机构登录或安全验证由本人完成，核验后续传。保留原件。
+// @version      2.1.0
+// @description  只使用知网官方入口。后台串行下载，遇到登录交给本人，核验后继续。保留原件。
 // @description:en Download selected papers in the background, pause for manual sign-in or verification, and preserve existing files.
 // @author       HUST HuangZhenbin (v1.5.0), local modifications
 // @license      MIT
@@ -93,6 +93,18 @@
         return '';
     }
 
+    // The standard CNKI PDF button also goes through /bar/download/order.
+    // Accept that route only on the explicit PDF control, after verifying the paper.
+    function officialPDF(a,href) {
+        return a?.id==='pdfDown' && /PDF\s*下载/i.test(a.textContent.trim()) &&
+            /^https:\/\/bar\.cnki\.net\/bar\/download\/order(?:[?#]|$)/i.test(href);
+    }
+    function activateCNKI(a) {
+        const old=a.getAttribute('target');
+        try {a.target='_self';a.click()} finally {
+            if(old===null)a.removeAttribute('target');else a.setAttribute('target',old);
+        }
+    }
     function cnkiPage(wanted, command='check') {
         if (!cnkiLink(location.href)) return {status:'unexpected_origin'};
         const gate = pageGate();
@@ -100,6 +112,30 @@
         if (command === 'gate') return {status:'clear'};
         if (location.hostname !== 'kns.cnki.net') return {status:'unexpected_origin'};
         const norm = s => (s || '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu,'');
+        if (/^\/kcms2?\/article\/abstract(?:\/|$)/i.test(location.pathname)) {
+            const get=sel=>document.querySelector(sel)?.innerText?.trim()||'';
+            const title=get('.wx-tit h1')||get('h1.title');
+            const author=get('.wx-tit .author')||get('.author');
+            const journal=get('.doc-top .publication-name')||get('.top-tip .publication-name');
+            const pub=get('.doc-top')||get('.top-tip');
+            if(!title || !author || !pub)return {status:'loading'};
+            const sameDOI=!!wanted.doi&&document.body.innerText.toLowerCase().includes(wanted.doi.toLowerCase());
+            if(norm(title)!==norm(wanted.title)||!wanted.author||!norm(author).includes(norm(wanted.author))||
+              (!sameDOI&&(!wanted.journal||norm(wanted.journal)!==norm(journal)||!wanted.year||!pub.includes(String(wanted.year)))))return {status:'mismatch'};
+            const b=[...document.querySelectorAll('a#pdfDown,.btn-dlpdf a')].find(n=>n.getClientRects().length && getComputedStyle(n).visibility!=='hidden');
+            if(!b)return {status:'no_pdf'};
+            const label=[b.title,b.className,b.getAttribute('aria-label'),b.textContent].join(' ');
+            const why=blockText(label);
+            if(why)return {status:why};
+            if(/icon-notlogged/.test(label))return {status:'login_required'};
+            if(/支付|购买|付费|扣费|收费|无权限|[¥￥]\s*\d/.test(label)||/确认付款|支付金额|确认购买|余额不足|立即购买|付费下载|扣费确认/.test(document.body.innerText))return {status:'access_denied'};
+            const href=cnkiLink(b.getAttribute('href'));
+            if(!href||!/PDF\s*下载/i.test(label))return {status:'no_pdf'};
+            if(/\/(?:pay|payorder|purchase|buy|checkout|order)(?:[/.?#]|$)/i.test(href)&&!officialPDF(b,href))return {status:'access_denied'};
+            if(command!=='download')return {status:'ready',detail:true};
+            activateCNKI(b);
+            return {status:'submitted'};
+        }
         const rows = [...document.querySelectorAll('tbody tr,.list-item,div[class*="result-item"]')].filter(t=>!t.closest('#cnki-overlay'));
         const records = rows.map(tr => {
             const link = tr.querySelector('.name a.fz14,.name a[href*="kcms"],a.fz14,.title a[href*="kcms"]');
@@ -115,7 +151,10 @@
             if (wanted.cnki && x.key && wanted.cnki.toUpperCase() !== x.key.toUpperCase()) return false;
             if (wanted.author && !norm(x.author).includes(norm(wanted.author))) return false;
             if (wanted.journal && norm(wanted.journal)!==norm(x.journal)) return false;
-            if (wanted.year && x.date && !x.date.includes(String(wanted.year)) && !x.key.startsWith(wanted.cnki || '_')) return false;
+            // The result list can show online-first dates. Only the detail page can
+            // resolve a different publication year, after title/author/journal match.
+            if (wanted.year && x.date && !x.date.includes(String(wanted.year)) && !(wanted.cnki&&x.key) &&
+                !(wanted.author && wanted.journal && /^https:\/\/kns\.cnki\.net\/kcms2?\/article\/abstract(?:[/?#]|$)/i.test(x.link.href)))return false;
             return !!(wanted.cnki && x.key || (wanted.author && (wanted.journal || wanted.year && x.date)));
         });
         if (matches.length !== 1) {
@@ -124,20 +163,23 @@
         }
         const row = matches[0], a=row.tr.querySelector('a.downloadlink,a.icon-download,a#pdfDown,.btn-dlpdf a');
         const meta = {key:row.key,title:row.title};
-        if (!a) return {...meta,status:'no_pdf'};
+        const needDetails=()=>{
+            if(!/^https:\/\/kns\.cnki\.net\/kcms2?\/article\/abstract(?:[/?#]|$)/i.test(cnkiLink(row.link.href)))return {...meta,status:'no_pdf'};
+            if(command==='detail')activateCNKI(row.link);
+            return {...meta,status:'details'};
+        };
+        if (!a) return needDetails();
         const label=[a.className,a.title,a.getAttribute('aria-label'),a.textContent].join(' ');
         if (/icon-notlogged/.test(label) || blockText(label)==='login_required') return {...meta,status:'login_required'};
         if (blockText(label) || /icon-(?:pay|noauth)|购买|无权限|付费|收费|扣款|扣费|支付|[¥￥]\s*\d/i.test(label)) return {...meta,status:'access_denied'};
         const target=cnkiLink(a.getAttribute('href'));
         if (!target) return {...meta,status:'no_pdf'};
         if (/\/(?:pay|payorder|purchase|buy|checkout)(?:[/.?#]|$)/i.test(target))return {...meta,status:'access_denied'};
-        if (/\/(?:download\/)?order(?:[/.?#]|$)/i.test(target)&&!/机构下载|免费下载|已订购/.test(label))return {...meta,status:'access_denied'};
+        if (wanted.year&&row.date&&!row.date.includes(String(wanted.year)))return needDetails();
+        if (/\/(?:download\/)?order(?:[/.?#]|$)/i.test(target))return needDetails();
         if (!a.getClientRects().length || getComputedStyle(a).visibility==='hidden') return {...meta,status:'no_pdf'};
         if (command !== 'download') return {...meta,status:'ready'};
-        const old=a.getAttribute('target');
-        try { a.target='_self'; a.click(); } finally {
-            if(old===null) a.removeAttribute('target'); else a.setAttribute('target',old);
-        }
+        activateCNKI(a);
         return {...meta,status:'submitted'};
     }
     // CNKI_PAGE_END
@@ -163,7 +205,7 @@
     const i18n = {
         zh: {
             title: "📚 知网批量下载助手",
-            version: "v2.0.0",
+            version: "v2.1.0",
             guide_title: "使用配置检查：",
             guide_browser: "<b>浏览器设置：</b>请关闭“下载前询问位置”。",
             guide_tamper: "<b>权限：</b>请允许扩展访问“管理下载”权限。",
@@ -232,7 +274,7 @@
         },
         en: {
             title: "📚 CNKI Batch Downloader",
-            version: "v2.0.0",
+            version: "v2.1.0",
             guide_title: "Config Check:",
             guide_browser: "<b>Browser:</b> Disable 'Ask where to save'.",
             guide_tamper: "<b>Tampermonkey:</b> Allow 'Manage Downloads'.",
@@ -1034,7 +1076,7 @@
         if(/收费|购买|付费|无权限|扣费|支付|[¥￥]\s*\d|icon-(?:pay|noauth)/.test(label))return 'access_denied';
         const pdf=cnkiLink(anchor.getAttribute('href'),landed);
         if(!pdf)return 'no_pdf';
-        if(/\/(?:pay|payorder|purchase|buy|checkout|order)(?:[/.?#]|$)/i.test(pdf))return 'access_denied';
+        if(/\/(?:pay|payorder|purchase|buy|checkout|order)(?:[/.?#]|$)/i.test(pdf)&&!officialPDF(anchor,pdf))return 'access_denied';
         updateStatus(item.id,'downloading',t('status_downloading'));
         const response=await transfer(pdf,'blob');
         const state=await validateBlob(response.response,response.status,response.finalUrl||pdf);

@@ -20,7 +20,7 @@ function fixture(status,options={}){
             if(cmd.includes("'accept'")){state='ok';value={...record,status:state};}
             if(cmd.includes("'next'")&&state==='ok')value=null;
             queue.push(cmd);
-            return {exit_code:0,output:JSON.stringify(value)};
+            return {exit_code:0,output:(cmd.includes("'accept'")?'Multiple definitions in dictionary\n':'')+JSON.stringify(value)};
         }
     };
     for(const n of ['status','open','close','snapshot','act','evaluate','navigate'])t['mcp__t3_code__'+(n==='close'?'t3_':'')+'preview_'+n]=async args=>{
@@ -30,11 +30,12 @@ function fixture(status,options={}){
         if(n==='snapshot')return wrap({accessibilityTree:'- button "机构登录" [ref=login]'});
         if(n==='evaluate'){
             if(args.expression.includes(',"download")')){
-                if(options.complete)files=[{path:'/tmp/example.pdf',sizeBytes:4567,url:'https://kns.cnki.net/file',completedAt:'2026-01-01T00:00:00Z'}];
+                if(options.complete)files=[{path:'/tmp/example.pdf',sizeBytes:4567,url:options.url||'https://kns.cnki.net/file?token=unit-test',completedAt:'2026-01-01T00:00:00Z'}];
                 return wrap({value:{status:'submitted'}});
             }
             if(args.expression.includes(',"gate")'))return wrap({value:{status:'clear'}});
-            return wrap({value:{status,key:record.cnki}});
+            const stage=options.sequence?.shift()||status;
+            return wrap({value:{status:stage,key:record.cnki}});
         }
         return wrap(statusView());
     };
@@ -45,7 +46,21 @@ test('Normal path stays hidden and admits a new file only through the queue chec
     assert.equal(r.state,'done');assert.deepEqual(r.completed,['C02']);
     assert.deepEqual(x.calls.filter(a=>a[0]==='open').map(a=>a[1].open),[false]);
     assert.equal(x.calls.at(-1)[0],'close');
-    assert.ok(x.queue.some(cmd=>cmd.includes("'accept'")));assert.deepEqual(x.marks,['waiting_download']);
+    const accepted=x.queue.find(cmd=>cmd.includes("'accept'"));
+    assert.match(accepted,/'--host' 'kns\.cnki\.net'/);assert.match(accepted,/'--bytes' '4567'/);
+    assert.ok(!x.queue.some(cmd=>cmd.includes('unit-test')));assert.deepEqual(x.marks,['waiting_download']);
+});
+test('An off-site receipt never enters the CNKI-only queue.',async()=>{
+    const x=fixture('ready',{complete:true,url:'https://kns.cnki.net.example.org/paper.pdf'}),r=await x.go();
+    assert.equal(r.state,'origin_rejected');
+    assert.equal(x.queue.some(c=>c.includes("'accept'")),false);
+    assert.deepEqual(x.marks,['waiting_download','origin_rejected']);
+});
+test('Transient empty results and not-logged labels before the session loads do not trigger a popup.',async()=>{
+    const x=fixture('ready',{complete:true,sequence:['not_found','login_required','details','details','ready']});
+    assert.equal((await x.go()).state,'done');
+    assert.deepEqual(x.calls.filter(a=>a[0]==='open').map(a=>a[1].open),[false]);
+    assert.equal(x.calls.filter(a=>a[0]==='evaluate'&&a[1].expression.includes(',"detail")')).length,1);
 });
 for(const gate of ['login_required','captcha_required'])test(gate+' exposes one tab, submits nothing and never acts on a challenge.',async()=>{
     const x=fixture(gate),r=await x.go();

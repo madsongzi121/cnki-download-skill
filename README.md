@@ -1,10 +1,10 @@
 # cnki-download-skill
 
-**后台队列与 PDF 核验 · v2.0.0**
+**知网官方渠道与下载回执 · v2.1.0**
 
-首次整理为 T3 Code Skill，支持用 RIS 建立下载队列。此历史版本保留部分期刊官网和已有文件的核验入口。
+限定中国知网官方检索、详情和下载入口。用浏览器的下载回执与本地 PDF 共同确认收件。
 
-[下载 v2.0.0 安装包](https://github.com/madsongzi121/cnki-download-skill/releases/download/v2.0.0/cnki-internal_2.0.0.zip) · [所有版本](https://github.com/madsongzi121/cnki-download-skill/releases) · [更新记录](CHANGELOG.md)
+[下载 v2.1.0 安装包](https://github.com/madsongzi121/cnki-download-skill/releases/download/v2.1.0/cnki-internal_2.1.0.zip) · [所有版本](https://github.com/madsongzi121/cnki-download-skill/releases) · [更新记录](CHANGELOG.md)
 
 ## 安装和使用
 
@@ -18,9 +18,10 @@
 
 ## 版本索引
 
+- [v2.1.0](https://github.com/madsongzi121/cnki-download-skill/releases/tag/v2.1.0)　知网官方渠道与下载回执
 - [v2.0.0](https://github.com/madsongzi121/cnki-download-skill/releases/tag/v2.0.0)　后台队列与 PDF 核验
 
-本次归档复测通过 35 项，其中 JavaScript 26 项、Python 9 项。测试在离线环境中完成，未实测当前知网网页的登录和验证流程。
+本次归档复测通过 40 项，其中 JavaScript 28 项、Python 12 项。测试在离线环境中完成，未实测当前知网网页的登录和验证流程。
 
 ## 来源
 

@@ -47,6 +47,36 @@ class TestQueue(unittest.TestCase):
         self.assertEqual(len(list(q.read_ris(self.ris))),1)
         self.assertEqual(self.it['cnki'],'TEST202601')
         self.assertEqual(self.it['year'],'2026')
+    def receive(self,host='kns.cnki.net',size=None):
+        return ('accept','--code','C01','--file',str(self.src),'--source','cnki','--host',host,
+                '--bytes',str(self.src.stat().st_size if size is None else size),'--received','2026-12-16T12:33:09.321Z')
+    def test_only_official_receipts(self):
+        self.cli('init','--ris',str(self.ris))
+        make_pdf(self.src)
+        for bad in ['notcnki.net','cnki.net.example.org','kns.cnki.net:443','login@cnki.net','example.org']:
+            self.assertNotEqual(self.cli(*self.receive(bad),check=False),0)
+        self.assertNotEqual(self.cli(*self.receive(size=1),check=False),0)
+        self.assertNotEqual(self.cli('accept','--code','C01','--file',str(self.src),'--source','cnki',check=False),0)
+        self.assertNotEqual(self.cli('init','--ris',str(self.ris),'--existing',str(self.root),check=False),0)
+        self.assertEqual(self.cli('summary')['remaining'],['C01'])
+        self.assertFalse((self.root/'原文').exists())
+    def test_no_legacy_queue_reuse(self):
+        path=self.root/'queue.json'
+        path.write_text(json.dumps({'version':1,'items':[self.it]}))
+        content=path.read_bytes()
+        self.assertNotEqual(self.cli('next',check=False),0)
+        self.assertEqual(path.read_bytes(),content)
+    def test_missing_receipt_excluded(self):
+        self.cli('init','--ris',str(self.ris))
+        make_pdf(self.src)
+        rec=self.cli(*self.receive('x.cnki.com.cn'))
+        self.assertEqual(rec['status'],'ok')
+        self.assertEqual(rec['downloadHost'],'x.cnki.com.cn')
+        path=self.root/'queue.json'
+        v=json.loads(path.read_text())
+        del v['items'][0]['downloadHost']
+        path.write_text(json.dumps(v))
+        self.assertEqual(self.cli('next')['status'],'stale')
     def test_bad_content(self):
         for content,expected in [(b'<form>please log in</form>','invalid_file'),(b'%PDF-1.6 damaged','invalid_file'),(b'CAJ123456','unsupported_format')]:
             self.src.write_bytes(content)
@@ -68,8 +98,9 @@ class TestQueue(unittest.TestCase):
         self.assertEqual(len(list(original.parent.glob('*.pdf'))),2)
     def test_stale(self):
         make_pdf(self.src)
-        q.publish_file(self.root,self.it,self.src,True)
-        self.assertEqual(self.it['status'],'existing')
+        q.publish_file(self.root,self.it,self.src)
+        self.it.update(source='cnki',downloadHost='kns.cnki.net',receivedAt='2026-12-16T08:00:00Z',receivedBytes=self.src.stat().st_size)
+        self.assertEqual(self.it['status'],'ok')
         (self.root/self.it['file']).write_bytes(b'changed')
         q.check_existing(self.root,[self.it])
         self.assertEqual(self.it['status'],'stale')
@@ -83,7 +114,7 @@ class TestQueue(unittest.TestCase):
         self.assertIsNone(self.cli('next'))
         self.assertEqual(self.cli('summary')['remaining'],['C01'])
         make_pdf(self.src)
-        saved=self.cli('accept','--code','C01','--file',str(self.src))
+        saved=self.cli(*self.receive())
         self.assertEqual(saved['pages'],2)
         self.assertEqual(self.cli('summary')['remaining'],[])
         self.assertIsNone(self.cli('next'))
@@ -95,7 +126,7 @@ class TestQueue(unittest.TestCase):
     def test_review_keeps_file_and_wrong_hash_is_rejected(self):
         self.cli('init','--ris',str(self.ris))
         make_pdf(self.src,title='Different paper')
-        reviewed=self.cli('accept','--code','C01','--file',str(self.src))
+        reviewed=self.cli(*self.receive())
         self.assertEqual(reviewed['status'],'review')
         self.assertEqual(q.sha(self.root/reviewed['reviewFile']),q.sha(self.src))
         self.assertNotEqual(self.cli('confirm-visual','--code','C01','--sha256','wrong',check=False),0)

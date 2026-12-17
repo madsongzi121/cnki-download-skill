@@ -1,6 +1,6 @@
 // Evaluate this expression inside Codex's functions.exec. No HTTP service or debugging port.
 (async function runCNKI({tools,dir,out,python='python3',tabId=null,afterManual=false,
-                         limit=20,waitSeconds=150,allowPrompt=true,delayMs=3000}) {
+                         limit=20,waitSeconds=900,allowPrompt=true,delayMs=3000}) {
     const q = s => "'"+String(s).replace(/'/g,"'\\''")+"'";
     const sleep = ms => new Promise(resolve=>setTimeout(resolve,ms));
     async function shell(cmd) {
@@ -8,7 +8,11 @@
         if(a.exit_code!==0)throw Error('本地队列命令未完成，请检查依赖和输出目录。');
         return a.output;
     }
-    const queue = async (...args)=>JSON.parse(await shell([python,dir+'/scripts/queue.py',...args,'--out',out].map(q).join(' ')));
+    const queue = async (...args)=>{
+        const stream=await shell([python,dir+'/scripts/queue.py',...args,'--out',out].map(q).join(' '));
+        // PTY output may interleave pypdf warnings and the final JSON line.
+        return JSON.parse(stream.trim().split(/\r?\n/).at(-1));
+    };
     const payload=await shell('cat '+q(dir+'/assets/知网批量下载助手.user.js'));
     const core=payload.split('// CNKI_PAGE_BEGIN')[1]?.split('// CNKI_PAGE_END')[0];
     if(!core?.includes('function cnkiPage')||core.length>16000)throw Error('页面适配器缺失或损坏');
@@ -21,7 +25,16 @@
     };
     const status=id=>call('status',id?{tabId:id}:{});
     const mine=s=>s.tabId && (s.control?.ownedByCaller===true || s.control?.owner==='unclaimed');
-    const approved=url=>typeof url==='string' && /^https:\/\/(?:[a-z0-9-]+\.)*cnki\.(?:net|com\.cn)(?:\/|$)/i.test(url);
+    const host=url=>typeof url==='string'&&url.match(/^https:\/\/((?:[a-z0-9-]+\.)*cnki\.(?:net|com\.cn))(?:\/|$)/i)?.[1]?.toLowerCase();
+    const approved=url=>!!host(url);
+    // Keep only the host and receipt metadata. The link itself may contain temporary credentials.
+    async function receive(it,file) {
+        const domain=host(file.url);
+        if(!domain || !file.path || !Number.isSafeInteger(file.sizeBytes) || file.sizeBytes<=0 ||
+            !Number.isFinite(Date.parse(file.completedAt)))return {status:'origin_rejected'};
+        return queue('accept','--code',it.code,'--file',file.path,'--source','cnki',
+            '--host',domain,'--received',file.completedAt,'--bytes',file.sizeBytes);
+    }
     const pages=new Set();
     let current=null, opened=null, lastManual=null;
     const result=async (state,extra={})=>({state,code:current?.code??null,completed,summary:await queue('summary'),...extra});
@@ -37,7 +50,7 @@
         if (!mine(s))return {status:'manual_control'};
         if (s.loading)return {status:'loading'};
         if (!approved(s.url))return {status:'unexpected_origin'};
-        const arg=JSON.stringify({title:it.title,author:it.author,journal:it.journal,year:it.year,cnki:it.cnki});
+        const arg=JSON.stringify({title:it.title,author:it.author,journal:it.journal,year:it.year,cnki:it.cnki,doi:it.doi});
         const r=await call('evaluate',{tabId:id,expression:'(()=>{'+core+'\nreturn cnkiPage('+arg+','+JSON.stringify(command)+')})()'});
         return r.value??{status:'loading'};
     };
@@ -74,14 +87,15 @@
         do {
             await sleep(Math.min(3000,Math.max(850,waitSeconds*20)));
             const a=await status(id);
-            const children=(a.tabs||[]).filter(p=>!previous.has(p.tabId)&&p.openerTabId===id&&approved(p.url));
+            const children=(a.tabs||[]).filter(p=>!previous.has(p.tabId)&&p.owner!=='human'&&approved(p.url)&&
+                (p.openerTabId===id||(!p.openerTabId&&!p.visible&&/^https:\/\/bar\.cnki\.net\/bar\/download\//i.test(p.url))));
             if(children.length===1){landing=children[0].tabId;pages.add(landing);}
             const b=landing===id?a:await status(landing);
             const files=[...new Map([...(a.downloads||[]),...(b.downloads||[])].map(d=>[fp(d),d])).values()]
-                .filter(d=>!before.has(fp(d)) && d.path && d.sizeBytes>0 && approved(d.url));
+                .filter(d=>!before.has(fp(d)) && d.path && d.sizeBytes>0);
             if(files.length>1)return {status:'download_not_confirmed',tabId:landing};
             if(files.length===1){
-                const saved=await queue('accept','--code',it.code,'--file',files[0].path,'--source','cnki');
+                const saved=await receive(it,files[0]);
                 return {status:saved.status,tabId:landing};
             }
             if(!mine(b))return {status:'manual_control',tabId:landing};
@@ -104,14 +118,15 @@
                 Date.parse(f.completedAt)>=Date.parse(current.submittedAt));
             if(hits.length>1)return result('download_not_confirmed');
             if(hits.length===1){
-                const saved=await queue('accept','--code',current.code,'--file',hits[0].path,'--source','cnki');
+                const saved=await receive(current,hits[0]);
                 if(saved.status!=='ok')return result(saved.status);
                 completed.push(current.code);
             }
         }
     }
     // A user-owned page is never navigated. A new background tab reuses the normal browser profile.
-    if(tabId && !afterManual && prior.tabId===tabId && mine(prior) && /^https:\/\/kns\.cnki\.net\/kns8s\/defaultresult\/index\?/.test(prior.url)){
+    const isDetail=url=>/^https:\/\/kns\.cnki\.net\/kcms2?\/article\/abstract(?:[/?#]|$)/i.test(url);
+    if(tabId && !afterManual && prior.tabId===tabId && mine(prior) && (isDetail(prior.url)||/^https:\/\/kns\.cnki\.net\/kns8s\/defaultresult\/index\?/.test(prior.url))){
         opened=tabId;pages.add(opened);
     }
     try{
@@ -126,12 +141,17 @@
             }else{
                 const state=await status(opened);
                 if(!mine(state))return result('manual_control',{tabId:opened});
-                if(i>0 || state.url!==url)await call('navigate',{tabId:opened,url,readiness:'domContentLoaded'});
+                if(i>0 || (!isDetail(state.url)&&state.url!==url))await call('navigate',{tabId:opened,url,readiness:'domContentLoaded'});
             }
-            let r;
-            for(let j=0;j<15;j++){
+            let r,following=false;
+            for(let j=0;j<32;j++){
                 r=await inspect(opened,current);
-                if(r.status!=='loading')break;
+                if(r.status==='details'){
+                    if(!following){
+                        following=true;
+                        await inspect(opened,current,'detail').catch(()=>{});
+                    }
+                }else if(r.status!=='loading'&&!(j<7&&['not_found','mismatch','no_pdf','login_required'].includes(r.status)))break;
                 await sleep(800);
             }
             if(r.status==='ready'){
@@ -144,11 +164,11 @@
                 if(allowPrompt)await reveal(id,r.status);
                 return result(r.status,{tabId:lastManual,exact:r.key===current.cnki&&!!r.key});
             }
-            if(r.status==='ok'||r.status==='existing')completed.push(current.code);
+            if(r.status==='ok')completed.push(current.code);
             else if(['access_denied','not_found','mismatch','no_pdf','unsupported_format','invalid_file','review'].includes(r.status)){
                 await mark(r.status);
             } else {
-                if(r.status==='download_not_confirmed')await mark(r.status);
+                if(['download_not_confirmed','origin_rejected'].includes(r.status))await mark(r.status);
                 return result(r.status,{tabId:id});
             }
             if(id!==opened)await closeOwn(id);

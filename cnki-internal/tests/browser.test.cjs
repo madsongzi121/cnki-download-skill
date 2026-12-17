@@ -50,10 +50,49 @@ test('A unique, matching record submits once. No click on duplicates, identity m
     a.title='下载';d.body.insertAdjacentHTML('beforeend',row);
     assert.equal(w.page(wanted,'download').status,'mismatch');assert.equal(clicks,1);
 });
+test('An early online date and no identifier require the full citation check before download.',t=>{
+    const {w,d}=setup(t);
+    d.querySelector('.date').textContent='2025-02-06';
+    d.querySelector('a.fz14').href='/kcms2/article/abstract?example=1';
+    let clicks=0;d.addEventListener('click',e=>{e.preventDefault();clicks++});
+    assert.equal(w.page({...wanted,cnki:''},'download').status,'details');
+    assert.equal(w.page({...wanted,cnki:'',author:'wrong'},'detail').status,'mismatch');
+    assert.equal(clicks,0);
+});
 test('Hidden validation widgets are ignored. A visible verification widget pauses all submissions.',t=>{
     const {w,d}=setup(t,row+'<section style="display:none"><div class="captcha-element"></div></section>');
     assert.equal(w.page(wanted).status,'ready');d.querySelector('section').style.display='block';
     assert.equal(w.page(wanted,'download').status,'captcha_required');
+});
+test('CNKI result with its shared order URL opens the matching article, never the untyped order link.',t=>{
+    const {w,d}=setup(t);
+    const title=d.querySelector('a.fz14'),file=d.querySelector('.downloadlink');
+    title.href='/kcms2/article/abstract?x=123';file.href='https://bar.cnki.net/bar/download/order';file.title='下载';
+    const clicks=[];
+    d.addEventListener('click',e=>{clicks.push(e.target);e.preventDefault()});
+    assert.equal(w.page(wanted).status,'details');
+    assert.equal(w.page(wanted,'detail').status,'details');
+    assert.deepEqual(clicks,[title]);
+    file.title='未登录';assert.equal(w.page(wanted).status,'login_required');
+    file.title='付费下载';assert.equal(w.page(wanted).status,'access_denied');
+    assert.equal(clicks.length,1);
+});
+test('Only a matching article and the labelled official PDF button can submit. CAJ, other orders and payments stay untouched.',t=>{
+    const {w,d}=setup(t,'<div class="doc-top"><a class="publication-name">包装工程 .</a> 2026</div>'+
+        '<div class="wx-tit"><h1>手部精细动作</h1><div class="author">王某 1</div></div>'+
+        '<a id="cajDown" href="https://bar.cnki.net/bar/download/order">CAJ下载</a>'+
+        '<a id="pdfDown" href="https://bar.cnki.net/bar/download/order" target="_blank">PDF下载</a>');
+    w.history.replaceState(null,'','/kcms2/article/abstract?key=1');
+    const clicks=[];
+    d.addEventListener('click',e=>{clicks.push(e.target.id);e.preventDefault()});
+    assert.equal(w.page({...wanted,title:'wrong'},'download').status,'mismatch');
+    assert.equal(w.page(wanted).status,'ready');assert.equal(w.page(wanted,'download').status,'submitted');
+    const pdf=d.querySelector('#pdfDown');
+    assert.equal(pdf.target,'_blank');
+    pdf.href='https://bar.cnki.net/pay/order';assert.equal(w.page(wanted,'download').status,'access_denied');
+    pdf.href='https://bar.cnki.net/bar/download/order';d.body.insertAdjacentHTML('beforeend','<div>确认购买</div>');
+    assert.equal(w.page(wanted,'download').status,'access_denied');
+    assert.deepEqual(clicks,['pdfDown']);
 });
 test('Scans deduplicate. Successful simulated download is silent and never overwrites. History skips the next attempt.',async t=>{
     const x=setup(t);x.scan();x.get('scan').click();assert.equal(x.items().length,1);

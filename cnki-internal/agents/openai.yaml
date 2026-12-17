@@ -1,5 +1,4 @@
 interface:
-  display_name: "知网后台下载助手"
-  short_description: "用内置浏览器补齐中文论文，遇到登录再提示，保留进度并逐份核验 PDF"
-  default_prompt: "使用 $cnki-internal 继续下载这个项目里还缺的国内论文，核对全文并更新下载进度。"
-
+  display_name: "知网官方下载助手"
+  short_description: "仅通过中国知网下载论文，后台逐篇核验文件，登录时由用户本人操作"
+  default_prompt: "用 $cnki-internal 只从中国知网官方下载并核验本项目的国内论文，需要登录时让我操作。"
