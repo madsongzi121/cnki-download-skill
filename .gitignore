@@ -1,0 +1,34 @@
+# Downloaded documents and queue state
+outputs/
+原文/
+待核对/
+*.pdf
+*.caj
+*.nh
+*.kdh
+*.ris
+*.enw
+*.bib
+*.docx
+*.zip
+queue.json
+.cnki-run.json
+下载进度.md
+知网下载核验表.csv
+待下载题名.txt
+
+# Local credentials, browser data and dependencies
+.env
+.env.*
+*.key
+*.pem
+*.log
+[Cc]ookies*
+[Bb]rowser-profile/
+playwright/.auth/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+node_modules/
+.DS_Store
