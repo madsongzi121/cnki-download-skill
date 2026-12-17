@@ -1,4 +1,4 @@
 interface:
-  display_name: "知网官方下载助手"
-  short_description: "仅通过中国知网下载论文，后台逐篇核验文件，登录时由用户本人操作"
-  default_prompt: "用 $cnki-internal 只从中国知网官方下载并核验本项目的国内论文，需要登录时让我操作。"
+  display_name: "知网官网连续下载"
+  short_description: "先检查知网机构登录，再用内置浏览器后台串行下载和核验论文，支持断点续传"
+  default_prompt: "用 $cnki-internal 连续下载这份 RIS 清单里的国内论文，先检查机构/IP 登录，未登录时显示内置浏览器，我操作后自动转后台。"

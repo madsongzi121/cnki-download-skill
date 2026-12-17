@@ -2,8 +2,8 @@
 // @name         知网批量下载助手（知网官方渠道限定）
 // @name:en      CNKI Batch Downloader (local resume edition)
 // @namespace    local.cnki.download.resume
-// @version      2.1.0
-// @description  只使用知网官方入口。后台串行下载，遇到登录交给本人，核验后继续。保留原件。
+// @version      2.2.0
+// @description  知网官方入口，T3 机构登录预检，后台串行下载，人工验证后复查，保留原件。
 // @description:en Download selected papers in the background, pause for manual sign-in or verification, and preserve existing files.
 // @author       HUST HuangZhenbin (v1.5.0), local modifications
 // @license      MIT
@@ -58,7 +58,8 @@
             r.top >= innerHeight || r.left >= innerWidth) return false;
         for (let p=el; p; p=p.parentElement) {
             const s = getComputedStyle(p);
-            if (s.display === 'none' || s.visibility === 'hidden' || s.visibility === 'collapse' || s.opacity === '0') return false;
+            if (p.hidden || p.getAttribute('aria-hidden')==='true' || s.display === 'none' ||
+                s.visibility === 'hidden' || s.visibility === 'collapse' || s.opacity === '0') return false;
         }
         return true;
     }
@@ -68,6 +69,45 @@
         return Array.from(document.querySelectorAll(widgets)).some(onScreen);
     }
 
+    // Read only visible account controls. Never infer institution access from a personal
+    // account, the availability of a PDF, an author's affiliation or a cached flag.
+    function institutionStatus() {
+        const visible=sel=>Array.from(document.querySelectorAll(sel)).filter(el=>
+            !el.closest('#cnki-overlay,tbody,.author,.list-item,.wx-tit,article,footer') && onScreen(el));
+        const text=el=>Array.from(el.childNodes,n=>{
+            if(n.nodeType===3)return n.nodeValue.replace(/\s+/g,'');
+            if(n.nodeType!==1||n.matches('input,script,style,textarea,select,template,form')||!onScreen(n))return '';
+            return text(n);
+        }).join('\n');
+        const accountArea='header,[role=banner],.header,#header,.head,.topbar,.top-bar,.top-menu,.user-info,.login-info,.user-box,.login-box,#login,.loginbar,.org-login,.institution-login,.org-info,.welcome,.top-login,.login-status';
+        const chooser='dialog,[role=dialog],[role=listbox],[role=option],[aria-modal=true],.layui-layer,.modal,.suggest,.dropdown-menu,.org-list,form';
+        const headers=visible(accountArea).filter(el=>!el.closest(chooser));
+        const buttons=Array.from(document.querySelectorAll('a,button,[role=button]'))
+            .filter(el=>/机构|IP|校外访问|欢迎/.test(el.textContent) && !el.closest('#cnki-overlay,main,tbody,article,footer') && onScreen(el))
+            .map(text).filter(t=>t.length<65);
+        // Never concatenate neighboring controls such as personal “退出” and “机构登录”.
+        const labels=headers.map(text).filter(t=>t.length<1600).concat(buttons).flatMap(s=>s.split('\n')).filter(Boolean);
+        if (labels.some(t=>/机构(?:账号|登录|授权)?(?:已过期|已失效|未登录)|未登录机构|未通过IP认证|IP认证失败|机构登录失败/.test(t)))return 'login_required';
+        if (labels.some(t=>/^(?:请先|请|进入)?(?:机构登录|IP登录|登录机构)$/.test(t)))return 'login_required';
+        if (labels.some(t=>/退出机构(?:登录)?|机构退出|机构已登录|机构登录成功|已通过IP认证|IP(?:登录|认证)成功|IP已登录|^已登录机构[：:]|欢迎.{2,60}的朋友/.test(t)))return 'institution_ready';
+        // Some KNS headers show only the signed-in institution's name.
+        const names=visible('#orgName,#orgname,.org-name,.orgName,.orgname,.institution-name,.institutionName,.org-user-name,.organization-name,.user-org,#institutionName,.org-info .name,.org-login .name,.institution-login .name');
+        const named=names.some(el=>{
+            if(!el.closest(accountArea)||el.closest(chooser)||el.closest('main,.result-list,.result-table-list'))return false;
+            const name=text(el).replace(/\n/g,'');
+            return name.length>=3 && name.length<=80 && !/选择|注册|登录|退出|切换|未认证|试用|^机构|请|游客|^个人/.test(name) &&
+                /大学|学院|学校|图书馆|研究[所院]|科学院|医院|中心|有限公司/.test(name);
+        });
+        if (named) return 'institution_ready';
+        return labels.some(t=>/机构登录|IP登录|校外访问|登录机构/.test(t))?'login_required':'session_unknown';
+    }
+
+    function serviceNotice(text) {
+        if (/(?:访问|请求|操作|下载|检索)(?:次数)?(?:过于|太|过)?频繁|下载(?:次数|数量|量)?(?:已达|达到|超出|超过).{0,8}(?:上限|限制|限额)|(?:限制|暂停)(?:当日|今日)?下载|请稍后再试|Too Many Requests|^429\b/i.test(text))return 'rate_limited';
+        if (/请(?:按顺序|依次|按提示)(?:点选|点击)|请(?:点选|点击图中|点击下图)|拖动.{0,12}(?:拼图|滑块)|安全验证|滑块验证|拼图验证|人机验证|请完成以下验证|请通过验证后|访问行为异常/.test(text))return 'captcha_required';
+        return '';
+    }
+
     function blockText(text) {
         if (/机构未订购|不在.{0,16}订购范围|无下载权限|暂无.{0,8}(?:下载|访问)权限|需付费|付费下载|立即购买|确认购买|余额不足|购买该文献|支付订单|支付金额|扣费确认/.test(text)) return 'access_denied';
         if (/请先登录|需登录|登录后(?:方可|才能|可)?(?:使用|阅读|下载|访问)|请登录后|登录已失效|未登录/.test(text)) return 'login_required';
@@ -75,21 +115,23 @@
     }
 
     function pageGate() {
-        if (hasChallenge()) return 'captcha_required';
         const body = document.body;
         if (!body) return 'loading';
-        const popups = [...document.querySelectorAll('[role=dialog],.layui-layer,.loginbox,.login-box,.login-form,.login-regist,.modal,.cz-alert,button,input[type=password]')]
+        const popups = [...document.querySelectorAll('dialog,[role=dialog],[role=alert],.layui-layer,.loginbox,.login-box,.login-form,.login-regist,.modal,.cz-alert,button,input[type=password]')]
             .filter(n => !n.closest('#cnki-overlay') && onScreen(n));
-        if (popups.some(n => n.matches('input[type=password]') || /^IP\s*登录/.test(n.textContent.trim()))) return 'login_required';
         const popupText = popups.map(n => n.innerText || '').join(' ');
+        const listing=!!document.querySelector('td.name,.wx-tit h1,h1.title');
+        const challenge=hasChallenge();
+        const pageText=!listing||challenge?(body.innerText||'').slice(0,2600):'';
+        const notice=serviceNotice([popupText,pageText,listing?'':document.title].join(' '));
+        if (notice==='rate_limited')return notice;
+        if (challenge)return 'captcha_required';
+        if (notice) return notice;
+        if (popups.some(n => n.matches('input[type=password]') || /^IP\s*登录/.test(n.textContent.trim()))) return 'login_required';
         const reason = blockText(popupText);
         if (reason) return reason;
         if (/(?:^|\.)login\.cnki\.net$/.test(location.hostname) || /\/(?:login|signin)(?:[/.]|$)/i.test(location.pathname)) return 'login_required';
-        if (!document.querySelector('td.name,.wx-tit h1,h1.title')) {
-            const text = (body.innerText || '').slice(0,2600);
-            if (/^.{0,25}(?:安全验证|人机验证|滑块验证)$/.test(document.title) || /请完成安全验证后|请完成以下验证|请通过验证后|访问行为异常/.test(text)) return 'captcha_required';
-            return blockText(text);
-        }
+        if (!listing)return blockText(pageText.replace(/个人(?:账号)?未登录/g,''));
         return '';
     }
 
@@ -110,7 +152,9 @@
         const gate = pageGate();
         if (gate) return {status:gate};
         if (command === 'gate') return {status:'clear'};
+        if (command === 'session') return {status:institutionStatus()};
         if (location.hostname !== 'kns.cnki.net') return {status:'unexpected_origin'};
+        if (institutionStatus()==='login_required') return {status:'login_required'};
         const norm = s => (s || '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu,'');
         if (/^\/kcms2?\/article\/abstract(?:\/|$)/i.test(location.pathname)) {
             const get=sel=>document.querySelector(sel)?.innerText?.trim()||'';
@@ -191,8 +235,7 @@
     const defaultLang = navigator.language.includes('zh') ? 'zh' : 'en';
     let currentLang = GM_getValue('cnki_lang', defaultLang);
 
-    const DEFAULT_MIN_DELAY = 1500; 
-    const DEFAULT_MAX_DELAY = 3000; 
+    const REQUEST_GAP_MS = 4000;
     const DEFAULT_FOLDER = "CNKI_Downloads";
 
     let isRunning = false;
@@ -205,7 +248,7 @@
     const i18n = {
         zh: {
             title: "📚 知网批量下载助手",
-            version: "v2.1.0",
+            version: "v2.2.0",
             guide_title: "使用配置检查：",
             guide_browser: "<b>浏览器设置：</b>请关闭“下载前询问位置”。",
             guide_tamper: "<b>权限：</b>请允许扩展访问“管理下载”权限。",
@@ -248,6 +291,7 @@
             status_skip: "⚠ 跳过",
             status_ready: "准备就绪",
             status_stopped: "🚫 已停止",
+            status_limited: "知网提示访问受限，本批已暂停。请按网站提示处理。",
             status_scanned: "新增 {new} 条，共 {total} 条。",
             status_total: "列表共 {total} 条",
             status_finished: "✅ 任务完成",
@@ -274,7 +318,7 @@
         },
         en: {
             title: "📚 CNKI Batch Downloader",
-            version: "v2.1.0",
+            version: "v2.2.0",
             guide_title: "Config Check:",
             guide_browser: "<b>Browser:</b> Disable 'Ask where to save'.",
             guide_tamper: "<b>Tampermonkey:</b> Allow 'Manage Downloads'.",
@@ -317,6 +361,7 @@
             status_skip: "⚠ Skipped",
             status_ready: "Ready",
             status_stopped: "🚫 Stopped",
+            status_limited: "CNKI requested a pause. Follow the site's instructions before resuming.",
             status_scanned: "Added {new}, Total {total}.",
             status_total: "Total {total}",
             status_finished: "✅ Finished",
@@ -732,7 +777,8 @@
         copy?.querySelectorAll('[style]').forEach(n=>{if(n.style.display==='none'||n.style.visibility==='hidden'||n.style.opacity==='0')n.remove()});
         const text = (copy?.textContent||'').replace(/\s+/g,' ').slice(0,4000);
         const normal = copy?.querySelector('a#pdfDown[href],.btn-dlpdf a[href],.operate-btn a[href],#DownLoadParts a[href]');
-        if (/\/(?:verify|captcha)(?:[/.?]|$)/i.test(url) || /访问行为异常|请完成安全验证后|请完成以下验证/.test(text) ||
+        if (status===429 || serviceNotice(text)==='rate_limited')return 'rate_limited';
+        if (/\/(?:verify|captcha)(?:[/.?]|$)/i.test(url) || serviceNotice(text)==='captcha_required' ||
             (!normal && (copy?.querySelector('.captcha-element,#captcha-element,iframe[src*="captcha"]') ||
              /拖动.{0,12}(拼图|滑块)|拼图校验|安全验证/.test(text+' '+doc.title)))) return 'captcha_required';
         if (status===401 || /^https:\/\/(?:passport|login)\.cnki\.net\//i.test(url) || /\/login(?:[/.?]|$)/i.test(url) ||
@@ -1096,6 +1142,7 @@
         if(!items.length){updateStatusText(t('alert_no_check'));return;}
         const folder=document.getElementById('cnki-folder').value.split(/[\\/]/).map(safePart).filter(Boolean).join('/');
         const save=()=>sessionStorage.setItem('cnki_resume_data_v2',JSON.stringify(data));
+        let limited=false;
         stopping=false;setRunning(true);
         try {
             for(const item of items) {
@@ -1104,6 +1151,7 @@
                 for(let attempt=0;attempt<2;attempt++){
                     try { result=await processSingleItem(item,folder); }
                     catch {result='error';}
+                    if(result==='rate_limited'){limited=true;stopping=true;break;}
                     if(stopping || !['login_required','captcha_required'].includes(result))break;
                     item.status='wait';item.errorMsg='';save();
                     if(attempt===1){stopping=true;break;}
@@ -1118,12 +1166,12 @@
                 if(box && item.status!=='error')box.checked=false;
                 const status=item.status==='no_pdf'?'nopdf':item.status;
                 updateStatus(item.id,status,t('status_'+status));
-                if(!stopping && item!==items[items.length-1])await sleep(DEFAULT_MIN_DELAY+Math.random()*(DEFAULT_MAX_DELAY-DEFAULT_MIN_DELAY));
+                if(!stopping && item!==items[items.length-1])await sleep(REQUEST_GAP_MS);
             }
         } finally {
             setRunning(false);
             renderTable();
-            updateStatusText(t(stopping?'status_stopped':'status_finished'));
+            updateStatusText(t(limited?'status_limited':stopping?'status_stopped':'status_finished'));
             if(!stopping)showFinalReport();
         }
     }

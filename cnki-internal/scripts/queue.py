@@ -1,5 +1,6 @@
 """RIS -> durable full-text queue. No network, no credentials or signed links."""
 import argparse, collections, hashlib, json, os, re, sys, tempfile, unicodedata, subprocess
+import secrets, time
 from pathlib import Path
 from urllib.parse import quote
 from datetime import datetime, timezone
@@ -11,7 +12,7 @@ STATUS = {
     'invalid_file':'下载内容不是完整 PDF', 'review':'文件待人工核对',
     'ok':'下载并核对通过', 'stale':'文件缺失或校验变化', 'interrupted':'中断待续',
     'unsupported_format':'知网原件为非 PDF 格式', 'waiting_download':'已提交，须先查下载记录',
-    'origin_rejected':'下载来源无法确认为知网'
+    'origin_rejected':'下载来源无法确认为知网', 'rate_limited':'知网提示限流，整批已暂停'
 }
 OK={'ok'}
 def official_host(host):
@@ -36,7 +37,8 @@ def atomic(f,txt):
     os.replace(tmp.name,f)
 
 def read_ris(file):
-    seen=set();ids=set();row=collections.defaultdict(list)
+    by_key={};by_doi={};by_citation=collections.defaultdict(list)
+    items=[];ids=set();row=collections.defaultdict(list)
     for line in file.read_text('utf-8-sig').splitlines():
         m=re.match(r'^([A-Z][A-Z0-9])\s+-\s?(.*)$',line)
         if not m:continue
@@ -52,15 +54,35 @@ def read_ris(file):
         authors=fields['AU'] or fields['A1'];who=authors[0] if authors else ''
         year=re.search(r'(?:19|20)\d\d',val('PY','Y1'))
         yr=year.group(0) if year else ''
-        unique=key or (titlecode,norm(who),yr)
-        if unique in seen:continue
-        seen.add(unique)
+        journal=val('JO','JF','T2')
+        doi=re.sub(r'^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)','',val('DO'),flags=re.I).strip()
+        standard=doi.lower() if re.fullmatch(r'10\.\d{4,9}/\S+',doi) else ''
+        citation=(titlecode,norm(who),norm(journal),yr)
+        duplicate=(by_key.get(key) if key else None) or (by_doi.get(standard) if standard else None)
+        if not duplicate:
+            # Join a sparse RIS record to the richer one. Never guess between two conflicting IDs.
+            compatible=[x for x in by_citation[citation]
+                        if (all(citation) or (key==x['cnki'] and doi.lower()==x['doi'].lower())) and
+                        (not key or not x['cnki'] or key==x['cnki']) and
+                        (not doi or not x['doi'] or doi.lower()==x['doi'].lower())]
+            if len(compatible)==1:duplicate=compatible[0]
+        if duplicate:
+            if not duplicate['cnki'] and key:duplicate['cnki']=key;by_key[key]=duplicate
+            if not duplicate['doi'] and standard:duplicate['doi']=doi;by_doi[standard]=duplicate
+            for k,v in [('author',who),('journal',journal),('year',yr)]:
+                if not duplicate[k]:duplicate[k]=v
+            continue
         code=val('ID')
-        if not re.fullmatch(r'[A-Za-z0-9_-]{1,36}',code) or code in ids:code='CN'+str(len(seen)).zfill(3)
+        if not re.fullmatch(r'[A-Za-z0-9_-]{1,36}',code) or code in ids:code='CN'+str(len(items)+1).zfill(3)
         while code in ids:code+='x'
         ids.add(code)
-        yield dict(code=code,title=title,author=who,journal=val('JO','JF','T2'),year=yr,cnki=key,doi=val('DO'),
-                   status='pending',url='https://kns.cnki.net/kns8s/defaultresult/index?kw='+quote('"'+title+'"',safe=''))
+        item=dict(code=code,title=title,author=who,journal=journal,year=yr,cnki=key,doi=doi,
+                  status='pending',url='https://kns.cnki.net/kns8s/defaultresult/index?kw='+quote('"'+title+'"',safe=''))
+        items.append(item)
+        if key:by_key[key]=item
+        if standard:by_doi[standard]=item
+        by_citation[citation].append(item)
+    yield from items
 def ocr_page(f):
     swift=Path('/usr/bin/swift')
     script=Path(__file__).with_name('scan.swift')
@@ -132,12 +154,15 @@ def publish_file(root,it,src):
     rel,digest=save_copy(root,it,src,'原文')
     it.update(status='ok',pages=n,sha256=digest,file=rel,verifiedAt=stamp())
 def check_existing(root,items):
+    changed=False
     for it in items:
         if it['status'] not in OK:continue
         f=root/it['file']
         if not valid_receipt(it) or f.resolve().parent!=root/'原文' or f.is_symlink() or not f.is_file() or f.stat().st_size!=it['receivedBytes'] or sha(f)!=it['sha256']:
+            changed=True
             it.update(status='stale')
-            for field in ('file','sha256','verifiedAt','pages','submittedAt','source','downloadHost','receivedAt','receivedBytes'):it.pop(field,None)
+            for field in ('file','sha256','verifiedAt','pages','submittedAt','submittedTab','pauseTab','source','downloadHost','receivedAt','receivedBytes'):it.pop(field,None)
+    return changed
 def confirm_visual(root,it,args):
     """An explicit post-review receipt for a rendered scan. No automated callers."""
     from pypdf import PdfReader
@@ -169,9 +194,44 @@ def write_report(root,data):
     atomic(root/'queue.json',json.dumps(data,ensure_ascii=False,indent=2)+'\n')
     atomic(root/'下载进度.md','\n'.join(lines)+'\n')
     atomic(root/'待下载题名.txt',''.join(i['title']+'\n' for i in entries if i['status'] not in OK))
+def driver_lock(root,args):
+    """Short commands hold flock. A renewable local lease spans the browser waits."""
+    path=root/'.cnki-run.json'
+    now=time.time()
+    if path.is_symlink():raise ValueError('队列锁路径异常')
+    active=json.loads(path.read_text()) if path.exists() else {}
+    if active.get('until',0)<=now:active={}
+    if args.op=='begin':
+        if active:return {'state':'busy'}
+        active={'lease':secrets.token_hex(16)}
+    elif args.op=='stop':
+        if not active:return {'state':'idle'}
+        active['stop']=True
+        atomic(path,json.dumps(active))
+        return {'state':'stopping'}
+    elif args.lease or args.op in ('heartbeat','end'):
+        if not args.lease or active.get('lease')!=args.lease:return {'state':'lease_lost'}
+        if args.op=='end':
+            path.unlink()
+            return {'state':'released'}
+        if active.get('stop') and (args.op in ('heartbeat','next') or
+                                   args.op=='mark' and args.state=='waiting_download'):
+            return {'state':'stopped'}
+    elif active and args.op not in ('summary','get','next'):
+        return {'state':'busy'}
+    else:return None
+    active['until']=now+180
+    atomic(path,json.dumps(active))
+    if args.op=='begin':return {'state':'acquired','lease':active['lease']}
+    if args.op=='heartbeat':return {'state':'running'}
+
 def main():
     ap=argparse.ArgumentParser()
-    ap.add_argument('op',choices=['init','next','mark','accept','summary','retry','get','confirm-visual'])
+    ap.add_argument('op',choices=['init','next','mark','accept','summary','retry','get','confirm-visual',
+                                  'begin','heartbeat','end','stop'])
+    ap.add_argument('--lease')
+    ap.add_argument('--tab')
+    ap.add_argument('--unclicked',action='store_true')
     ap.add_argument('--source',choices=['cnki'])
     ap.add_argument('--host')
     ap.add_argument('--received')
@@ -182,20 +242,45 @@ def main():
     args=ap.parse_args()
     root=Path(args.out).resolve()
     root.mkdir(parents=True,exist_ok=True)
+    # Serialize short read/modify/write transactions, even for simultaneous starts.
+    if os.name=='posix':
+        import fcntl
+        fd=os.open(root,os.O_RDONLY)
+        try:
+            fcntl.flock(fd,fcntl.LOCK_EX)
+            result=execute(root,args,ap)
+        finally:os.close(fd)
+    else:
+        if args.op in ('begin','stop','heartbeat','end') or args.lease:ap.error('后台驱动需要 macOS 或 Linux 文件锁')
+        result=execute(root,args,ap)
+    print(json.dumps(result,ensure_ascii=False))
+
+def execute(root,args,ap):
     path=root/'queue.json'
-    if path.exists():data=json.loads(path.read_text('utf8'))
+    new=not path.exists()
+    if not new:data=json.loads(path.read_text('utf8'))
     elif args.op=='init' and args.ris:data={'version':2,'channel':'cnki','risHash':sha(Path(args.ris)),'items':list(read_ris(Path(args.ris)))}
     else:ap.error('请先 init')
     if data.get('channel')!='cnki' or data.get('version')!=2:ap.error('请选择知网专用队列，其他来源的旧队列保持原样')
     entries=data['items']
     if not entries:ap.error('RIS 中没有中文或知网题录')
-    check_existing(root,entries)
+    if args.tab and not re.fullmatch(r'[-a-zA-Z0-9_:.]{1,160}',args.tab):ap.error('无效的标签标识')
+    if args.op in ('heartbeat','end','stop'):return driver_lock(root,args)
+    if args.op!='begin':
+        guard=driver_lock(root,args)
+        if guard is not None:return guard
+    # At batch boundaries verify all previously saved files. Avoid rehashing the
+    # entire library for every mark/accept/next in a single exclusive run.
+    dirty=new
+    if not args.lease or args.op=='summary':
+        dirty=check_existing(root,entries) or dirty
     if args.op=='init':
         if data['risHash']!=sha(Path(args.ris)):ap.error('目录已有其他清单，请换目录')
     if args.op in ('accept','mark','retry','get','confirm-visual'):
         it=next((i for i in entries if i['code']==args.code),None)
         if not it:ap.error('编号不存在')
         if args.op!='get' and it['status'] not in OK:
+            dirty=True
             if args.op=='accept':
                 receipt=dict(source=args.source,downloadHost=args.host,receivedAt=args.received,receivedBytes=args.bytes)
                 if not valid_receipt(receipt) or not args.file:ap.error('需要知网浏览器下载记录')
@@ -203,18 +288,35 @@ def main():
                 if not src.is_file() or src.is_symlink() or src.stat().st_size!=args.bytes:ap.error('文件与知网下载记录不一致')
                 publish_file(root,it,src)
                 it.update(receipt)
+                it.pop('pauseTab',None)
+                it.pop('submittedTab',None)
             elif args.op=='confirm-visual':confirm_visual(root,it,args)
             elif args.op=='retry':
                 it['status']='pending'
-                for field in ('submittedAt','source','downloadHost','receivedAt','receivedBytes','reviewFile','reviewHash','pages'):it.pop(field,None)
+                for field in ('submittedAt','submittedTab','pauseTab','source','downloadHost','receivedAt','receivedBytes','reviewFile','reviewHash','pages'):it.pop(field,None)
             elif args.state in STATUS and args.state not in OK:
+                if args.unclicked:
+                    if it['status']!='waiting_download' or args.state!='interrupted':ap.error('只能撤销已证明未点击的提交准备')
+                    it.pop('submittedAt',None)
+                    it.pop('submittedTab',None)
+                    it.pop('pauseTab',None)
+                if args.state=='waiting_download' and it.get('submittedAt'):ap.error('本条已提交，请先核对回执')
+                if args.tab:it['pauseTab']=args.tab
                 it['status']=args.state
-                if args.state=='waiting_download':it['submittedAt']=datetime.now(timezone.utc).isoformat(timespec='milliseconds')
+                if args.state=='waiting_download':
+                    it['submittedAt']=datetime.now(timezone.utc).isoformat(timespec='milliseconds')
+                    if args.tab:it['submittedTab']=args.tab
             else:ap.error('只有校验文件才能标记成功')
-    write_report(root,data)
-    if args.op=='next':result=next((i for i in entries if i['status'] in READY),None)
+    if dirty or 'counts' not in data or not (root/'下载进度.md').exists() or not (root/'待下载题名.txt').exists():
+        write_report(root,data)
+    if args.op=='begin':return driver_lock(root,args)
+    if args.op=='next':
+        if args.lease:
+            paused=next((i for i in entries if i['status'] in ('rate_limited','waiting_download','download_not_confirmed','login_required','captcha_required')),None)
+            if paused:return paused
+        result=next((i for i in entries if i['status'] in READY),None)
     elif args.op in ('accept','mark','retry','get','confirm-visual'):result=it
     else:result={'counts':data['counts'],'total':len(entries),'remaining':[i['code'] for i in entries if i['status'] not in OK]}
-    print(json.dumps(result,ensure_ascii=False))
+    return result
 if __name__=='__main__':main()
 

@@ -37,6 +37,57 @@ function setup(t,html=row){
     return {w,d,get,items,requests,queue,files,pops,scan,start,mem};
 }
 const tick=()=>new Promise(res=>setImmediate(res));
+test('Preflight needs institutional evidence, with no account details in the result.',t=>{
+    const {w,d}=setup(t,'<header>我的CNKI 退出登录</header>'+row+'<footer>欢迎某大学的朋友</footer>');
+    const get=()=>w.page({},'session');
+    assert.equal(get().status,'session_unknown');
+    const h=d.querySelector('header');
+    h.innerHTML='<a>机构登录</a><span style="display:none">退出机构</span>';
+    assert.equal(get().status,'login_required');
+    h.innerHTML='<span class="org-name">某理工大学</span> 个人登录';
+    assert.equal(get().status,'institution_ready');
+    assert.doesNotMatch(JSON.stringify(get()),/大学/);
+    h.innerHTML='<span aria-hidden="true" class="org-name">某理工大学</span>';
+    assert.equal(get().status,'session_unknown');
+    for(const txt of ['退出机构','欢迎 某大学 的朋友！','IP认证成功','机构已登录']){
+        h.textContent=txt;assert.equal(get().status,'institution_ready');
+    }
+    h.textContent='机构登录已过期';
+    assert.equal(get().status,'login_required');
+});
+test('Visible prompts stop clicks, including both types of human verification and a service limit.',t=>{
+    const {w,d}=setup(t,'<header>退出机构</header>'+row+'<div role="dialog"></div>');
+    const dialog=d.querySelector('[role=dialog]');
+    d.addEventListener('click',()=>assert.fail('should not submit'));
+    for(const v of ['请按顺序点选文字','请依次点击图中的图标','请拖动滑块拼图','请先完成人机验证']){
+        dialog.textContent=v;
+        for(const action of ['session','check','download'])assert.equal(w.page(wanted,action).status,'captcha_required');
+    }
+    dialog.textContent='您访问过于频繁，请稍后再试';
+    assert.equal(w.page(wanted,'download').status,'rate_limited');
+    dialog.style.display='none';
+    assert.equal(w.page(wanted).status,'ready');
+});
+test('Do not combine unrelated account controls, a candidate institution, or a personal session into authorization.',t=>{
+    const {w,d}=setup(t,'<header><a>退出</a><a>机构登录</a></header>');
+    const session=()=>w.page({},'session').status;
+    assert.equal(session(),'login_required');
+    d.body.innerHTML='<header><div role="dialog">选择机构<span class="org-name">模拟大学</span></div></header>';
+    assert.notEqual(session(),'institution_ready');
+    d.body.innerHTML='<header><span class="org-name">某大学</span>个人未登录</header>';
+    assert.equal(session(),'institution_ready');
+    d.body.innerHTML='<header><span>退出机构</span><button>机构登录</button></header>';
+    assert.equal(session(),'login_required');
+});
+test('A quota warning overrides a simultaneous challenge.',t=>{
+    const {w}=setup(t,row+'<div role="dialog">下载次数达到上限，请完成安全验证</div><div class="captcha-element"></div>');
+    assert.equal(w.page(wanted,'download').status,'rate_limited');
+});
+test('A site 429 response pauses the userscript and never opens another tab.',async t=>{
+    const x=setup(t);x.scan();x.queue.push({status:429,responseText:'Too Many Requests'});
+    await x.start();assert.equal(x.items()[0].status,'wait');
+    assert.equal(x.requests.length,1);assert.equal(x.pops.length+x.files.length,0);
+});
 test('A unique, matching record submits once. No click on duplicates, identity mismatch or off-site links.',t=>{
     const {w,d}=setup(t);
     const a=d.querySelector('a.downloadlink');let clicks=0;

@@ -47,6 +47,61 @@ class TestQueue(unittest.TestCase):
         self.assertEqual(len(list(q.read_ris(self.ris))),1)
         self.assertEqual(self.it['cnki'],'TEST202601')
         self.assertEqual(self.it['year'],'2026')
+    def test_join_sparse_records_without_losing_conflicting_ids(self):
+        bare=RIS.replace('CJFDTotal-','noid-')
+        other=RIS.replace('TEST202601','TEST202602')
+        self.ris.write_text(bare+RIS+other+RIS)
+        items=list(q.read_ris(self.ris))
+        self.assertEqual([i['cnki'] for i in items],['TEST202601','TEST202602'])
+        self.assertEqual(len({i['code'] for i in items}),2)
+    def test_doi_dedup_preserves_first_code(self):
+        a=RIS.replace('ER  -','DO  - https://doi.org/10.1234/Test.44\nER  -')
+        b=a.replace('https://doi.org/10.1234/Test.44','10.1234/test.44').replace('CJFDTotal-','noid-').replace('2026','2025').replace('C01','C02')
+        self.ris.write_text(a+b)
+        items=list(q.read_ris(self.ris))
+        self.assertEqual([(x['code'],x['doi']) for x in items],[('C01','10.1234/Test.44')])
+    def test_exclusive_lease_stop_reclaim(self):
+        self.cli('init','--ris',str(self.ris))
+        token=self.cli('begin')['lease']
+        self.assertEqual(self.cli('begin')['state'],'busy')
+        self.assertEqual(self.cli('retry','--code','C01')['state'],'busy')
+        self.assertEqual(self.cli('heartbeat','--lease',token)['state'],'running')
+        self.assertEqual(self.cli('end','--lease','other')['state'],'lease_lost')
+        self.assertEqual(self.cli('stop')['state'],'stopping')
+        self.assertEqual(self.cli('mark','--code','C01','--state','waiting_download','--lease',token)['state'],'stopped')
+        self.assertEqual(self.cli('next','--lease',token)['state'],'stopped')
+        self.assertEqual(self.cli('end','--lease',token)['state'],'released')
+        self.assertEqual(self.cli('next')['status'],'pending')
+        expired=self.cli('begin')['lease']
+        (self.root/'.cnki-run.json').write_text(json.dumps(dict(lease=expired,until=0)))
+        current=self.cli('begin')['lease']
+        self.assertNotEqual(current,expired)
+        self.assertEqual(self.cli('heartbeat','--lease',expired)['state'],'lease_lost')
+        self.assertEqual(self.cli('end','--lease',current)['state'],'released')
+    def test_durable_pending_receipt_and_known_nonclick(self):
+        self.cli('init','--ris',str(self.ris))
+        token=self.cli('begin')['lease']
+        args=['mark','--code','C01','--lease',token,'--state']
+        self.cli(*args,'waiting_download','--tab','t-1')
+        self.assertNotEqual(self.cli(*args,'waiting_download',check=False),0)
+        self.assertEqual(self.cli('next','--lease',token)['status'],'waiting_download')
+        self.cli(*args,'interrupted','--unclicked')
+        self.assertNotIn('submittedAt',self.cli('next','--lease',token))
+        t=self.cli(*args,'waiting_download','--tab','t-1')['submittedAt']
+        self.cli(*args,'captcha_required','--tab','t-2')
+        self.cli('end','--lease',token)
+        it=self.cli('next')
+        self.assertEqual((it['submittedAt'],it['pauseTab'],it['submittedTab']),(t,'t-2','t-1'))
+        make_pdf(self.src)
+        self.assertNotIn('submittedTab',self.cli(*self.receive()))
+    def test_idle_report_not_modified(self):
+        self.cli('init','--ris',str(self.ris))
+        before=(self.root/'queue.json').stat().st_mtime_ns
+        lease=self.cli('begin')['lease']
+        self.cli('summary','--lease',lease)
+        self.cli('next','--lease',lease)
+        self.cli('end','--lease',lease)
+        self.assertEqual(before,(self.root/'queue.json').stat().st_mtime_ns)
     def receive(self,host='kns.cnki.net',size=None):
         return ('accept','--code','C01','--file',str(self.src),'--source','cnki','--host',host,
                 '--bytes',str(self.src.stat().st_size if size is None else size),'--received','2026-12-16T12:33:09.321Z')

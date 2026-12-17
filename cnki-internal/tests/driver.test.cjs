@@ -15,6 +15,7 @@ function fixture(status,options={}){
         exec_command:async({cmd})=>{
             if(cmd.startsWith('cat '))return {exit_code:0,output:source};
             let value=record;
+            if(cmd.includes("'begin'"))value={state:'acquired',lease:'test'};
             if(cmd.includes("'mark'")){state=cmd.match(/'--state' '([^']+)'/)[1];marks.push(state);}
             if(cmd.includes("'summary'"))value={remaining:state==='ok'?[]:['C02']};
             if(cmd.includes("'accept'")){state='ok';value={...record,status:state};}
@@ -29,6 +30,7 @@ function fixture(status,options={}){
         if(n==='close')active=false;
         if(n==='snapshot')return wrap({accessibilityTree:'- button "机构登录" [ref=login]'});
         if(n==='evaluate'){
+            if(args.expression.endsWith(',"session")})()'))return wrap({value:{status:'institution_ready'}});
             if(args.expression.includes(',"download")')){
                 if(options.complete)files=[{path:'/tmp/example.pdf',sizeBytes:4567,url:options.url||'https://kns.cnki.net/file?token=unit-test',completedAt:'2026-01-01T00:00:00Z'}];
                 return wrap({value:{status:'submitted'}});
@@ -39,7 +41,7 @@ function fixture(status,options={}){
         }
         return wrap(statusView());
     };
-    return {calls,marks,queue,go:(extra={})=>run({tools:t,dir:'/safe',out:'/out',limit:1,waitSeconds:1,...extra})};
+    return {calls,marks,queue,go:(extra={})=>run({tools:t,dir:'/safe',out:'/out',limit:1,waitSeconds:1,manualTimeoutSeconds:0,...extra})};
 }
 test('Normal path stays hidden and admits a new file only through the queue checker.',async()=>{
     const x=fixture('ready',{complete:true}),r=await x.go();
@@ -90,5 +92,11 @@ test('Passive sign-in observer can resume once after a sign-out control appears.
 test('Timeout never counts as sign-in.',async()=>{
     const result=await resume({tools:{},tabId:'paper',reason:'login_required',timeoutSeconds:0,run:()=>assert.fail()});
     assert.equal(result.state,'login_required');
+});
+test('A simultaneous download limit in a human-owned tab never resumes the batch.',async()=>{
+    const tools={mcp__t3_code__preview_status:async()=>wrap({available:true,tabId:'paper',url}),
+        mcp__t3_code__preview_snapshot:async()=>wrap({accessibilityTree:'下载次数达到上限，请完成安全验证'})};
+    const r=await resume({tools,tabId:'paper',reason:'captcha_required',run:()=>assert.fail()});
+    assert.equal(r.state,'rate_limited');
 });
 
