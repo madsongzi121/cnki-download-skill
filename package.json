@@ -1,0 +1,23 @@
+{
+  "name": "cnki-download-skill",
+  "version": "3.0.0",
+  "private": true,
+  "description": "合规知网（CNKI）文献调研、后台静默 PDF 下载、验证自动弹窗续跑与知网研学综述准备 CLI & Agent Skill（Node.js + Python 零 npm 依赖）。",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/madsongzi121/cnki-download-skill.git"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "bin": {
+    "cnki-research": "./bin/cnki-research.js"
+  },
+  "scripts": {
+    "test:node": "node --test tests/node/*.test.js",
+    "test:python": "PYTHONPATH=python python3 -m unittest discover -s tests/python -p \"test_*.py\" -v",
+    "test": "npm run test:node && npm run test:python",
+    "doctor": "node bin/cnki-research.js doctor"
+  },
+  "dependencies": {}
+}

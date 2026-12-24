@@ -1,0 +1,22 @@
+{
+  "remoteDebuggingPort": 9222,
+  "chromeProfileDir": ".cnki-profile",
+  "projectsDir": "projects",
+  "pythonBinary": "python3",
+  "chromeBinary": null,
+  "waitForResultsMs": 12000,
+  "pollIntervalMs": 500,
+  "requestDelayMs": 2500,
+  "waitForDownloadSeconds": 60,
+  "pythonTimeoutMs": 60000,
+  "pdfOnly": true,
+  "captchaPolicy": "checkpoint",
+  "notifyOnPause": true,
+  "backgroundMode": true,
+  "autoLaunchBrowser": true,
+  "autoWaitOnPause": true,
+  "manualWaitTimeoutSeconds": 300,
+  "manualWaitPollMs": 1200,
+  "maxAutoResumesPerRun": 10,
+  "searchBaseUrl": "https://kns.cnki.net/kns8s/defaultresult/index?crossids=YSTT4HG0,LSTPFY1C,JUP3MUPD,MPMFIG1A,WQ0UVIAA,BLZOG7CK,PWFIRAGL,EMRPGLPA,NLBO1Z6R,NN3FJMUV&korder=SU&kw="
+}
